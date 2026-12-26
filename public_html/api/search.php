@@ -5,8 +5,10 @@ header('Content-Type: application/json; charset=utf-8');
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
 
 pos_require_permission('pos.use');
+pos_require_module(db(), 'pos');
 
 if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
     http_response_code(405);
@@ -19,12 +21,12 @@ try {
     $query = trim((string) ($_GET['q'] ?? ''));
     $categoryId = max(0, (int) ($_GET['category_id'] ?? 0));
     $limit = min(max((int) ($_GET['limit'] ?? 200), 1), 500);
-    $sql = 'SELECT p.id, p.category_id, p.sku_barcode, p.name, p.unit, p.price,
+    $sql = "SELECT p.id, p.category_id, p.sku_barcode, p.name, p.unit, p.price,
                    p.batch_number, p.stock_qty, c.name AS category_name,
                    c.color_code AS category_color
             FROM products p
             LEFT JOIN categories c ON c.id = p.category_id
-            WHERE p.price > 0';
+            WHERE p.price > 0 AND COALESCE(p.active, 1) = 1 AND COALESCE(p.product_kind, 'finished') = 'finished'";
     $params = [];
 
     if ($query !== '') {

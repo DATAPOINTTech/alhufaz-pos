@@ -3,7 +3,9 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
 pos_require_permission('sales.view');
+pos_require_module(db(), 'pos');
 
 $saleId = filter_var($_GET['sale_id'] ?? null, FILTER_VALIDATE_INT);
 if (!$saleId || $saleId < 1) {
@@ -42,6 +44,8 @@ try {
     );
     $paymentsStmt->execute([$saleId]);
     $payments = $paymentsStmt->fetchAll();
+    $returnedAmount = (float) ($sale['returned_amount'] ?? 0);
+    $netDue = max(0.0, (float) $sale['total_amount'] - $returnedAmount);
     $settings = [];
     foreach ($pdo->query('SELECT setting_key, setting_value FROM app_settings')->fetchAll() as $setting) {
         $settings[$setting['setting_key']] = $setting['setting_value'];
@@ -134,8 +138,12 @@ $receiptTitle = $sale['status'] === 'Quotation' ? 'Sales quotation' : 'Sales rec
     <tr><td>Discount (<?= h($discountLabel) ?>)</td><td>− <?= money((float) $sale['discount_amount']) ?></td></tr>
     <tr><td>Additional charges</td><td><?= money((float) $sale['additional_charges']) ?></td></tr>
     <tr class="grand"><td>Total due</td><td><?= money((float) $sale['total_amount']) ?></td></tr>
+    <?php if ($returnedAmount > 0): ?>
+      <tr><td>Returned credit</td><td>− <?= money($returnedAmount) ?></td></tr>
+      <tr><td>Net payable</td><td><?= money($netDue) ?></td></tr>
+    <?php endif; ?>
     <tr><td>Received to date</td><td><?= money((float) $sale['paid_amount']) ?></td></tr>
-    <tr><td>Balance due</td><td><?= money(max(0, (float) $sale['total_amount'] - (float) $sale['paid_amount'])) ?></td></tr>
+    <tr><td>Balance due</td><td><?= money(max(0, $netDue - (float) $sale['paid_amount'])) ?></td></tr>
     <?php if ((float) $sale['paid_amount'] > (float) $sale['total_amount']): ?>
       <tr><td>Change</td><td><?= money((float) $sale['paid_amount'] - (float) $sale['total_amount']) ?></td></tr>
     <?php endif; ?>

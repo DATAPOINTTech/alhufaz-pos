@@ -5,6 +5,8 @@ header('Content-Type: application/json; charset=utf-8');
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
+require_once __DIR__ . '/../includes/stock.php';
 
 final class SaleConflictException extends RuntimeException
 {
@@ -17,6 +19,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 pos_require_permission('pos.use');
+pos_require_module(db(), 'pos');
 pos_require_csrf();
 
 try {
@@ -247,9 +250,8 @@ try {
          (sale_id, product_id, quantity, unit, unit_price, batch_number, subtotal)
          VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
-    $stockStmt = $pdo->prepare(
-        'UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?'
-    );
+    $user = pos_current_user();
+    $userId = $user ? (int) $user['id'] : null;
 
     foreach ($normalizedItems as $item) {
         $itemStmt->execute([
@@ -262,8 +264,18 @@ try {
             $item['subtotal'],
         ]);
         if ($saleIntent !== 'Quotation') {
-            $stockStmt->execute([$item['quantity'], $item['product_id'], $item['quantity']]);
-            if ($stockStmt->rowCount() !== 1) {
+            try {
+                pos_adjust_product_stock(
+                    $pdo,
+                    (int) $item['product_id'],
+                    -(float) $item['quantity'],
+                    'sale',
+                    'sale',
+                    $saleId,
+                    'Sale ' . $invoiceNo,
+                    $userId
+                );
+            } catch (RuntimeException $e) {
                 throw new SaleConflictException('Stock changed during checkout. Please try again.');
             }
         }

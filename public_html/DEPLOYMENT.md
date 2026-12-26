@@ -15,8 +15,14 @@
 5. Upload `USMAN-AGRO-POS-cPanel.zip` to your account's home directory, outside the web-accessible document root, and extract its contents into the domain's document root (often `public_html`). The archive contains the application files at its root, including the hidden `.htaccess` rules. If uploading files individually, enable **Show Hidden Files** so `.htaccess` is included. Back up or rename any existing site files before replacing them. If you extract the archive inside the document root, remove the ZIP after extraction.
 6. In **File Manager**, edit `config/db.php` and replace the database name, user, and password placeholders with the full cPanel credentials. The host is usually `localhost`. Alternatively, configure `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASS` as server environment variables. The app deliberately has no usable default database credentials; sign-in will not work until valid values are configured. Do not share the configured file or include it in a public backup.
 7. Check that directories are normally `755` and files `644`; do not set permissions to `777`. In **MultiPHP INI Editor**, keep `display_errors` disabled and `log_errors` enabled. The included Apache rules select `index.php`, disable directory listings, add basic security headers, and block direct access to configuration, migration, install, and common backup files.
-8. Open the site using its `https://` address and complete the one-time **Create administrator** setup. The first admin is not created by a seeded password. Store the credentials securely.
+8. Open the site using its `https://` address and complete the one-time **Create administrator** setup. The first admin is not created by a seeded password. Store the credentials and the generated **one-time emergency recovery code** securely.
 9. Sign in, review the sample products, create cash/bank accounts, and update receipt and printer settings before using the system for real transactions.
+
+## Administrator password recovery
+
+- **On the sign-in screen**: Click **Forgot administrator password? Use recovery code**, enter your administrator username, your saved one-time recovery code, and a new password. The used code is rotated to a new one-time code immediately.
+- **Inside Administration**: Signed-in administrators can change their password, regenerate their recovery code, and create backup administrator accounts under **Administrator security & backup**.
+- **Server / CLI fallback**: If all recovery codes are lost, a server owner with terminal access can run `php bin/reset_admin.php <username> <new_password>` inside `public_html/` (the `bin/` directory is blocked from web access via `.htaccess`). Alternatively, update `password_hash` in the `users` table via phpMyAdmin using a `PASSWORD_DEFAULT` hash from PHP.
 
 The package is `USMAN-AGRO-POS-cPanel.zip` in the project folder. Keep the ZIP outside the live document root after upload or remove it from the server after extraction. Do not put database dumps, backups, or configured credential files in a publicly downloadable location.
 

@@ -13,10 +13,13 @@
   let csrfToken = '';
   let licenseInfo = null;
   let paymentAccounts = [];
+  let customersList = [];
   let adminData = null;
   let selectedSale = null;
   let selectedSaleAction = '';
+  let returnSaleContext = null;
   let searchTimer;
+  let salesSearchTimer;
 
   const $ = (selector) => document.querySelector(selector);
   const els = {
@@ -24,6 +27,7 @@
     authMessage: $('#authMessage'),
     setupForm: $('#setupForm'),
     loginForm: $('#loginForm'),
+    recoveryForm: $('#recoveryForm'),
     databaseHelp: $('#databaseHelp'),
     appShell: $('#appShell'),
     currentUser: $('#currentUser'),
@@ -139,6 +143,14 @@
       const result = await api('api/auth_status.php');
       csrfToken = result.data.csrf_token;
       licenseInfo = result.data.license || null;
+      if (result.data.defaults && window.UAP_I18N) {
+        if (!localStorage.getItem('uap-pos-lang') && result.data.defaults.language) {
+          window.UAP_I18N.applyLang(result.data.defaults.language);
+        }
+        if (!localStorage.getItem('uap-pos-theme') && result.data.defaults.theme) {
+          window.UAP_I18N.applyTheme(result.data.defaults.theme);
+        }
+      }
       if (result.data.user) {
         currentUser = result.data.user;
         permissions = new Set(result.data.permissions || []);
@@ -146,11 +158,13 @@
       } else {
         els.setupForm.hidden = result.data.setup_complete;
         els.loginForm.hidden = !result.data.setup_complete;
+        if (els.recoveryForm) els.recoveryForm.hidden = true;
         setAuthMessage('');
       }
     } catch (error) {
       els.setupForm.hidden = true;
       els.loginForm.hidden = true;
+      if (els.recoveryForm) els.recoveryForm.hidden = true;
       els.databaseHelp.hidden = false;
       setAuthMessage(error.message, 'error');
     }
@@ -184,15 +198,28 @@
     renderCart();
     showView('overview');
     loadCatalog();
+    loadCustomers();
     loadPaymentAccounts();
     if (can('sales.view')) loadSales();
     bindApplicationEvents();
+    window.__uapAuth = {
+      csrfToken,
+      user: currentUser,
+      license: licenseInfo,
+      isModuleAllowed,
+      refreshCatalog: loadCatalog,
+    };
+    window.dispatchEvent(new CustomEvent('uap:auth-ready', { detail: window.__uapAuth }));
   }
 
   function bindApplicationEvents() {
     if (bindApplicationEvents.bound) return;
     bindApplicationEvents.bound = true;
 
+    window.addEventListener('uap:operations-changed', () => {
+      loadCatalog();
+      if (currentUser?.role === 'Admin' && adminData) loadAdmin();
+    });
     document.querySelectorAll('.nav-tab').forEach((button) => {
       button.addEventListener('click', async () => {
         const view = button.dataset.view;
@@ -200,6 +227,7 @@
         if (view === 'bank') await loadBankData();
         if (view === 'sales') loadSales();
         showView(view);
+        window.dispatchEvent(new CustomEvent('uap:view-changed', { detail: { view } }));
       });
     });
 
@@ -222,6 +250,23 @@
 
     els.customerSelect.addEventListener('change', () => {
       els.customerFields.hidden = els.customerSelect.value !== 'new';
+      updateCustomerSelectionMeta();
+    });
+    $('#viewCustomerLedgerBtn')?.addEventListener('click', openCustomerLedger);
+    $('#salesSearch')?.addEventListener('input', () => {
+      window.clearTimeout(salesSearchTimer);
+      salesSearchTimer = window.setTimeout(loadSales, 220);
+    });
+    $('#salesStatusFilter')?.addEventListener('change', loadSales);
+    $('#saleReturnForm')?.addEventListener('submit', submitSaleReturn);
+    $('#returnPaymentMethod')?.addEventListener('change', () => {
+      selectPaymentAccount($('#returnCashAccount'), $('#returnPaymentMethod').value);
+    });
+    document.querySelectorAll('[data-close-pos-dialog]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dlg = document.getElementById(btn.dataset.closePosDialog);
+        if (dlg && typeof dlg.close === 'function') dlg.close();
+      });
     });
     els.clearCart.addEventListener('click', () => {
       cart.clear();
@@ -232,6 +277,7 @@
     els.paymentMethod.addEventListener('change', () => selectPaymentAccount(els.cashAccount, els.paymentMethod.value));
     $('#registerPaymentMethod').addEventListener('change', () => {
       selectPaymentAccount($('#registerPaymentAccount'), $('#registerPaymentMethod').value);
+      syncRegisterPaymentMax();
     });
     els.checkout.addEventListener('click', () => checkout(false));
     els.saveQuote.addEventListener('click', () => checkout(true));
@@ -253,7 +299,30 @@
     $('#staffForm').addEventListener('submit', saveStaff);
     $('#cancelStaffEdit').addEventListener('click', resetStaffForm);
     $('#accountForm').addEventListener('submit', saveAccount);
+    $('#cancelAccountEdit')?.addEventListener('click', resetAccountForm);
     $('#settingsForm').addEventListener('submit', saveSettings);
+    ['#settingCompany', '#settingPhone', '#settingAddress', '#settingFooter', '#settingWidth']
+      .forEach((sel) => $(sel)?.addEventListener('input', updateReceiptPreview));
+    $('#testReceiptPrintBtn')?.addEventListener('click', testReceiptPrint);
+    $('#adminProductSearch')?.addEventListener('input', renderProductRows);
+    $('#adminProductFilter')?.addEventListener('change', renderProductRows);
+    $('#adminProductStatusFilter')?.addEventListener('change', renderProductRows);
+    document.querySelectorAll('[data-admin-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => showAdminTab(btn.dataset.adminTab));
+    });
+    $('#copyInstallUidBtn')?.addEventListener('click', async () => {
+      const uid = $('#licInstallUid')?.textContent || '';
+      if (!uid || uid === '—') return;
+      try {
+        await navigator.clipboard.writeText(uid);
+        toast('Installation ID copied', 'success');
+      } catch {
+        toast('Copy failed', 'error');
+      }
+    });
+    $('#adminPasswordForm')?.addEventListener('submit', changeAdminPassword);
+    $('#adminRegenRecoveryForm')?.addEventListener('submit', regenerateAdminRecoveryCode);
+    $('#backupAdminForm')?.addEventListener('submit', createBackupAdmin);
     $('#csvStatementForm').addEventListener('submit', importStatement);
     $('#manualStatementForm').addEventListener('submit', addManualStatementLine);
     $('#reconcileForm').addEventListener('submit', finalizeReconciliation);
@@ -262,8 +331,19 @@
       if (currentUser && currentUser.role === 'Admin') {
         loadAdmin();
         showView('admin');
-        $('#licenseAdminCard')?.scrollIntoView({ behavior: 'smooth' });
+        showAdminTab('license');
       }
+    });
+  }
+
+  function showAdminTab(tab) {
+    document.querySelectorAll('[data-admin-tab]').forEach((btn) => {
+      const active = btn.dataset.adminTab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-admin-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.adminPanel !== tab;
     });
   }
 
@@ -303,23 +383,40 @@
     if (billingEl) billingEl.textContent = formatPkr(licenseInfo.price_pkr);
     if (expiresEl) expiresEl.textContent = licenseInfo.expires_at ? String(licenseInfo.expires_at).slice(0, 10) : '—';
     if (uidEl) uidEl.textContent = licenseInfo.installation_uid || '—';
-    if (keyInput && !keyInput.value && licenseInfo.license_key) keyInput.value = licenseInfo.license_key;
+    if (keyInput && licenseInfo.license_key) keyInput.placeholder = `Current: ${licenseInfo.license_key}`;
 
     const cards = $('#adminPlanCards');
     if (cards && Array.isArray(licenseInfo.plans)) {
-      cards.innerHTML = licenseInfo.plans.map((plan) => {
+      cards.replaceChildren();
+      licenseInfo.plans.forEach((plan) => {
         const isCurrent = plan.id === licenseInfo.plan_tier;
-        return `
-          <article class="plan-card ${isCurrent ? 'active-plan' : ''}">
-            <div class="plan-card-head">
-              <span class="tier-badge tier-${plan.id}">${plan.name}</span>
-              <strong class="plan-price">${formatPkr(plan.monthly_pkr)}<small>/mo</small></strong>
-            </div>
-            <p class="plan-yearly">${formatPkr(plan.yearly_pkr)} / year</p>
-            <ul class="plan-features">${(plan.features || []).map((f) => `<li>${f}</li>`).join('')}</ul>
-          </article>
-        `;
-      }).join('');
+        const card = document.createElement('article');
+        card.className = `plan-card ${isCurrent ? 'active-plan' : ''}`;
+        const head = document.createElement('div');
+        head.className = 'plan-card-head';
+        const badgeEl = document.createElement('span');
+        badgeEl.className = `tier-badge tier-${plan.id}`;
+        badgeEl.textContent = plan.name;
+        const priceEl = document.createElement('strong');
+        priceEl.className = 'plan-price';
+        priceEl.textContent = formatPkr(plan.monthly_pkr);
+        const mo = document.createElement('small');
+        mo.textContent = '/mo';
+        priceEl.appendChild(mo);
+        head.append(badgeEl, priceEl);
+        const yearly = document.createElement('p');
+        yearly.className = 'plan-yearly';
+        yearly.textContent = `${formatPkr(plan.yearly_pkr)} / year`;
+        const ul = document.createElement('ul');
+        ul.className = 'plan-features';
+        (plan.features || []).forEach((feature) => {
+          const li = document.createElement('li');
+          li.textContent = feature;
+          ul.appendChild(li);
+        });
+        card.append(head, yearly, ul);
+        cards.appendChild(card);
+      });
     }
   }
 
@@ -370,17 +467,60 @@
     }
   }
 
+  function showRecoveryCodeModal(code, title = 'Emergency recovery code', desc = '') {
+    const dlg = $('#recoveryCodeDialog');
+    if (!dlg || !code) return;
+    $('#recoveryCodeTitle').textContent = title;
+    if (desc) $('#recoveryCodeDesc').textContent = desc;
+    $('#recoveryCodeDisplay').textContent = code;
+    dlg.showModal();
+  }
+
+  $('#copyRecoveryCodeBtn')?.addEventListener('click', async () => {
+    const code = $('#recoveryCodeDisplay')?.textContent || '';
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      toast('Recovery code copied', 'success');
+    } catch {
+      toast('Copy failed — please write down the code manually', 'error');
+    }
+  });
+
+  $('#recoveryCodeConfirmBtn')?.addEventListener('click', () => {
+    $('#recoveryCodeDialog')?.close();
+  });
+
+  $('#openRecoveryBtn')?.addEventListener('click', () => {
+    els.loginForm.hidden = true;
+    if (els.recoveryForm) els.recoveryForm.hidden = false;
+    setAuthMessage('');
+  });
+
+  $('#backToLoginBtn')?.addEventListener('click', () => {
+    if (els.recoveryForm) els.recoveryForm.hidden = true;
+    els.loginForm.hidden = false;
+    setAuthMessage('');
+  });
+
   els.setupForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const form = new FormData(els.setupForm);
     try {
-      await postJson('api/setup_admin.php', {
+      const res = await postJson('api/setup_admin.php', {
         display_name: form.get('display_name'),
         username: form.get('username'),
         password: form.get('password'),
       });
       els.setupForm.reset();
       await checkAuth();
+      if (res.data?.recovery_code) {
+        showRecoveryCodeModal(
+          res.data.recovery_code,
+          'Save your emergency recovery code',
+          'Store this one-time code safely. If you ever forget your administrator password, use it on the sign-in screen to reset access.'
+        );
+      }
     } catch (error) {
       setAuthMessage(error.message, 'error');
     }
@@ -396,6 +536,29 @@
       });
       els.loginForm.reset();
       await checkAuth();
+    } catch (error) {
+      setAuthMessage(error.message, 'error');
+    }
+  });
+
+  els.recoveryForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(els.recoveryForm);
+    try {
+      const res = await postJson('api/reset_admin.php', {
+        username: form.get('username'),
+        recovery_code: form.get('recovery_code'),
+        new_password: form.get('new_password'),
+      });
+      els.recoveryForm.reset();
+      await checkAuth();
+      if (res.data?.recovery_code) {
+        showRecoveryCodeModal(
+          res.data.recovery_code,
+          'New emergency recovery code',
+          'Your previous recovery code has been used and invalidated. Save this new one-time recovery code.'
+        );
+      }
     } catch (error) {
       setAuthMessage(error.message, 'error');
     }
@@ -476,33 +639,38 @@
       paymentAccounts = result.data;
       setAccountOptions(els.cashAccount, paymentAccounts, true);
       setAccountOptions($('#registerPaymentAccount'), paymentAccounts, true);
+      if ($('#returnCashAccount')) {
+        setAccountOptions($('#returnCashAccount'), paymentAccounts, true);
+      }
     } catch (error) {
       toast(error.message, 'error');
     }
   }
 
+  function selectPaymentAccount(select, method) {
+    if (!select) return;
+    const accountType = {
+      Cash: 'Cash',
+      Card: 'Card',
+      'Mobile Money': 'Mobile Money',
+      'Bank Transfer': 'Bank',
+    }[method];
+    if (paymentAccounts.some((account) =>
+      String(account.id) === select.value && account.account_type === accountType
+    )) {
+      return;
+    }
+    const match = paymentAccounts.find((account) => account.account_type === accountType);
+    select.value = match ? String(match.id) : '';
+  }
+
   function setAccountOptions(select, accounts, chooseCash) {
+    if (!select) return;
     select.replaceChildren();
     if (!accounts.length) {
       const option = new Option('No active accounts configured', '');
       select.add(option);
       return;
-    }
-
-    function selectPaymentAccount(select, method) {
-      const accountType = {
-        Cash: 'Cash',
-        Card: 'Card',
-        'Mobile Money': 'Mobile Money',
-        'Bank Transfer': 'Bank',
-      }[method];
-      if (paymentAccounts.some((account) =>
-        String(account.id) === select.value && account.account_type === accountType
-      )) {
-        return;
-      }
-      const match = paymentAccounts.find((account) => account.account_type === accountType);
-      select.value = match ? String(match.id) : '';
     }
     accounts.forEach((account) => {
       const suffix = account.account_number ? ` · ${account.account_number}` : '';
@@ -511,6 +679,59 @@
     if (chooseCash) {
       const cashAccount = accounts.find((account) => account.account_type === 'Cash');
       select.value = String(cashAccount ? cashAccount.id : accounts[0].id);
+    }
+  }
+
+  async function loadCustomers(selectedId = null) {
+    try {
+      const result = await api('api/customers.php?limit=300');
+      customersList = Array.isArray(result.data) ? result.data : [];
+      const currentVal = selectedId ? String(selectedId) : (els.customerSelect.value || '1');
+      els.customerSelect.replaceChildren();
+      const walkIn = customersList.find((c) => Number(c.id) === 1);
+      els.customerSelect.add(new Option(walkIn ? walkIn.name : 'Walk-in Customer', '1'));
+      customersList.filter((c) => Number(c.id) !== 1).forEach((customer) => {
+        const bal = Number(customer.balance_due) || 0;
+        const phoneSuffix = customer.phone ? ` · ${customer.phone}` : '';
+        const balSuffix = bal > 0 ? ` (Due ${money(bal)})` : '';
+        els.customerSelect.add(new Option(`${customer.name}${phoneSuffix}${balSuffix}`, String(customer.id)));
+      });
+      const addOpt = new Option('+ Add customer details', 'new');
+      addOpt.id = 'newCustomerOption';
+      addOpt.disabled = !can('customers.manage');
+      els.customerSelect.add(addOpt);
+
+      if ([...els.customerSelect.options].some((o) => o.value === currentVal)) {
+        els.customerSelect.value = currentVal;
+      } else {
+        els.customerSelect.value = '1';
+      }
+      els.customerFields.hidden = els.customerSelect.value !== 'new';
+      updateCustomerSelectionMeta();
+    } catch {
+      // Keep default Walk-in option if offline
+    }
+  }
+
+  function updateCustomerSelectionMeta() {
+    const val = els.customerSelect.value;
+    const badge = $('#customerBalanceBadge');
+    const ledgerBtn = $('#viewCustomerLedgerBtn');
+    const id = Number(val);
+    const customer = customersList.find((c) => Number(c.id) === id);
+    if (badge) {
+      if (customer && id !== 1) {
+        const due = Number(customer.balance_due) || 0;
+        badge.textContent = due > 0
+          ? `Outstanding Khata balance: ${money(due)}`
+          : 'No outstanding balance';
+        badge.hidden = false;
+      } else {
+        badge.hidden = true;
+      }
+    }
+    if (ledgerBtn) {
+      ledgerBtn.hidden = !(customer && id >= 1 && val !== 'new' && can('sales.view'));
     }
   }
 
@@ -772,7 +993,11 @@
   }
 
   async function getCustomerId() {
-    if (els.customerSelect.value !== 'new') return 1;
+    const val = els.customerSelect.value;
+    if (val !== 'new') {
+      const id = Number(val);
+      return Number.isInteger(id) && id > 0 ? id : 1;
+    }
     if (!can('customers.manage')) throw new Error('You do not have permission to add customers');
     const name = els.customerName.value.trim();
     if (!name) throw new Error('Enter the customer name or choose Walk-in Customer');
@@ -832,6 +1057,9 @@
       resetCheckout();
       renderCart();
       renderProducts();
+      loadCustomers();
+      if (can('sales.view')) loadSales();
+      window.dispatchEvent(new CustomEvent('uap:data-changed'));
       toast(
         result.data.status === 'Quotation'
           ? `Quotation saved · ${result.data.invoice_no}`
@@ -863,9 +1091,14 @@
     const rows = $('#salesRows');
     rows.replaceChildren();
     try {
-      const result = await api('api/sales_list.php');
+      const params = new URLSearchParams();
+      const q = ($('#salesSearch')?.value || '').trim();
+      const status = $('#salesStatusFilter')?.value || 'all';
+      if (q) params.set('q', q);
+      if (status && status !== 'all') params.set('status', status);
+      const result = await api(`api/sales_list.php?${params.toString()}`);
       if (!result.data.length) {
-        addEmptyRow(rows, 8, 'No sales or quotations yet.');
+        addEmptyRow(rows, 8, 'No sales or quotations match your filter.');
         return;
       }
       result.data.forEach((sale) => rows.appendChild(saleRow(sale)));
@@ -876,14 +1109,19 @@
 
   function saleRow(sale) {
     const row = document.createElement('tr');
+    const netTotal = Math.max(0, Number(sale.total_amount) - Number(sale.returned_amount || 0));
+    const balance = Math.max(0, netTotal - Number(sale.paid_amount));
+    const totalDisplay = Number(sale.returned_amount || 0) > 0
+      ? `${money(netTotal)} (Ret ${money(sale.returned_amount)})`
+      : money(sale.total_amount);
     [
       sale.invoice_no,
       sale.sale_date,
       sale.customer_name,
       sale.status,
-      money(sale.total_amount),
+      totalDisplay,
       money(sale.paid_amount),
-      money(Number(sale.total_amount) - Number(sale.paid_amount)),
+      money(balance),
     ].forEach((text, index) => {
       const cell = document.createElement('td');
       cell.textContent = text;
@@ -904,6 +1142,9 @@
     if (sale.status === 'Pending' && can('payments.collect')) {
       actions.appendChild(actionButton('Collect', () => openRegisterPayment(sale, 'collect')));
     }
+    if ((sale.status === 'Completed' || sale.status === 'Pending') && can('sales.create')) {
+      actions.appendChild(actionButton('Return', () => openSaleReturn(sale)));
+    }
     row.appendChild(actions);
     return row;
   }
@@ -917,6 +1158,18 @@
     return button;
   }
 
+  function syncRegisterPaymentMax() {
+    if (!selectedSale) return;
+    const netTotal = Math.max(0, Number(selectedSale.total_amount) - Number(selectedSale.returned_amount || 0));
+    const balance = Math.max(0, netTotal - Number(selectedSale.paid_amount));
+    const method = $('#registerPaymentMethod').value;
+    if (method === 'Cash') {
+      $('#registerPaymentAmount').removeAttribute('max');
+    } else {
+      $('#registerPaymentAmount').max = money(balance);
+    }
+  }
+
   function openRegisterPayment(sale, action) {
     selectedSale = sale;
     selectedSaleAction = action;
@@ -924,13 +1177,141 @@
     $('#paymentEntryTitle').textContent = action === 'convert'
       ? `Convert quotation ${sale.invoice_no} to sale`
       : `Collect payment for ${sale.invoice_no}`;
-    const balance = Number(sale.total_amount) - Number(sale.paid_amount);
+    const netTotal = Math.max(0, Number(sale.total_amount) - Number(sale.returned_amount || 0));
+    const balance = Math.max(0, netTotal - Number(sale.paid_amount));
     $('#registerPaymentAmount').value = action === 'convert' ? '0' : money(balance);
-    $('#registerPaymentAmount').max = money(balance);
     $('#registerPaymentAmount').required = action !== 'convert';
     $('#registerPaymentMethod').value = 'Cash';
+    syncRegisterPaymentMax();
+    selectPaymentAccount($('#registerPaymentAccount'), 'Cash');
     $('#registerPaymentReference').value = '';
     $('#paymentEntry').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  async function openSaleReturn(sale) {
+    try {
+      const result = await api(`api/sale_return.php?sale_id=${Number(sale.id)}`);
+      returnSaleContext = result.data;
+      $('#saleReturnTitle').textContent = `Return · ${result.data.sale.invoice_no}`;
+      $('#saleReturnSummary').textContent =
+        `Customer: ${result.data.sale.customer_name} · Total ${money(result.data.sale.total_amount)} · Paid ${money(result.data.sale.paid_amount)}`;
+      const tbody = $('#saleReturnItems');
+      tbody.replaceChildren();
+      let hasReturnable = false;
+      result.data.items.forEach((item) => {
+        const remaining = Math.max(0, Number(item.quantity) - Number(item.returned_qty || 0));
+        if (remaining > 0) hasReturnable = true;
+        const tr = document.createElement('tr');
+        appendCell(tr, `${item.name} (${item.sku_barcode})`);
+        appendCell(tr, `${money(item.quantity)} ${item.unit}`);
+        appendCell(tr, `${money(item.returned_qty || 0)} ${item.unit}`);
+        const inputCell = document.createElement('td');
+        const qtyInput = document.createElement('input');
+        qtyInput.type = 'number';
+        qtyInput.min = '0';
+        qtyInput.max = money(remaining);
+        qtyInput.step = '0.01';
+        qtyInput.value = '0';
+        qtyInput.className = 'quantity-input';
+        qtyInput.dataset.saleItemId = item.sale_item_id;
+        qtyInput.disabled = remaining <= 0;
+        inputCell.appendChild(qtyInput);
+        tr.appendChild(inputCell);
+        tbody.appendChild(tr);
+      });
+      if (!hasReturnable) {
+        toast('All items on this sale have already been returned', 'error');
+        return;
+      }
+      $('#returnRefundAmount').value = '0';
+      $('#returnReason').value = '';
+      selectPaymentAccount($('#returnCashAccount'), $('#returnPaymentMethod').value);
+      $('#saleReturnDialog').showModal();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function submitSaleReturn(event) {
+    event.preventDefault();
+    if (!returnSaleContext) return;
+    const items = [...document.querySelectorAll('#saleReturnItems input[data-sale-item-id]')]
+      .map((input) => ({
+        sale_item_id: Number(input.dataset.saleItemId),
+        quantity: Number(input.value) || 0,
+      }))
+      .filter((item) => item.quantity > 0);
+    if (!items.length) {
+      toast('Enter a positive return quantity for at least one item', 'error');
+      return;
+    }
+    const refundAmount = Number($('#returnRefundAmount').value) || 0;
+    try {
+      const result = await postJson('api/sale_return.php', {
+        sale_id: Number(returnSaleContext.sale.id),
+        items,
+        refund_amount: refundAmount,
+        payment_method: $('#returnPaymentMethod').value,
+        cash_account_id: refundAmount > 0 ? Number($('#returnCashAccount').value) : null,
+        reason: $('#returnReason').value.trim(),
+      });
+      $('#saleReturnDialog').close();
+      toast(`Return ${result.data.return_no} recorded`, 'success');
+      await loadCatalog();
+      await loadCustomers();
+      await loadSales();
+      window.dispatchEvent(new CustomEvent('uap:data-changed'));
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function openCustomerLedger() {
+    const customerId = Number(els.customerSelect.value);
+    if (!customerId || els.customerSelect.value === 'new') return;
+    try {
+      const result = await api(`api/customer_ledger.php?customer_id=${customerId}`);
+      const { customer, summary, sales } = result.data;
+      $('#customerLedgerTitle').textContent = `${customer.name}${customer.phone ? ` · ${customer.phone}` : ''}`;
+      const stats = $('#customerLedgerStats');
+      stats.replaceChildren();
+      [
+        ['Total billed', money(summary.total_billed)],
+        ['Returned', money(summary.total_returned)],
+        ['Paid', money(summary.total_paid)],
+        ['Balance due', money(summary.balance_due)],
+      ].forEach(([labelText, valueText]) => {
+        const box = document.createElement('div');
+        const small = document.createElement('small');
+        small.textContent = labelText;
+        const strong = document.createElement('strong');
+        strong.textContent = valueText;
+        box.append(small, strong);
+        stats.appendChild(box);
+      });
+      const tbody = $('#customerLedgerRows');
+      tbody.replaceChildren();
+      if (!sales.length) {
+        addEmptyRow(tbody, 7, 'No transactions recorded for this customer yet.');
+      } else {
+        sales.forEach((s) => {
+          const tr = document.createElement('tr');
+          const net = Math.max(0, Number(s.total_amount) - Number(s.returned_amount || 0));
+          const bal = s.status === 'Quotation' ? 0 : Math.max(0, net - Number(s.paid_amount));
+          appendCell(tr, s.sale_date);
+          appendCell(tr, s.invoice_no);
+          appendCell(tr, s.status);
+          appendCell(tr, money(s.total_amount));
+          appendCell(tr, money(s.returned_amount || 0));
+          appendCell(tr, money(s.paid_amount));
+          appendCell(tr, money(bal));
+          tbody.appendChild(tr);
+        });
+      }
+      $('#customerLedgerDialog').showModal();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   }
 
   function closeRegisterPayment() {
@@ -965,7 +1346,9 @@
         'success'
       );
       closeRegisterPayment();
+      loadCustomers();
       loadSales();
+      window.dispatchEvent(new CustomEvent('uap:data-changed'));
     } catch (error) {
       toast(error.message, 'error');
     }
@@ -986,6 +1369,7 @@
     renderCategoryRows();
     renderProductRows();
     renderStaffData();
+    renderAdminAccounts();
     renderAccountRows();
     const settings = adminData.settings || {};
     $('#settingCompany').value = settings.company_name || 'USMAN AGRO PROCESSING';
@@ -993,6 +1377,9 @@
     $('#settingAddress').value = settings.receipt_address || '';
     $('#settingFooter').value = settings.receipt_footer || 'Thank you for your business.';
     $('#settingWidth').value = settings.printer_width || '80';
+    if ($('#settingDefaultLang')) $('#settingDefaultLang').value = settings.default_language || 'en';
+    if ($('#settingDefaultTheme')) $('#settingDefaultTheme').value = settings.default_theme || 'light';
+    updateReceiptPreview();
   }
 
   function renderCategoryRows() {
@@ -1067,19 +1454,63 @@
   function renderProductRows() {
     const list = $('#productRows');
     list.replaceChildren();
-    adminData.products.forEach((product) => {
+    const q = ($('#adminProductSearch')?.value || '').trim().toLowerCase();
+    const typeFilter = $('#adminProductFilter')?.value || 'all';
+    const statusFilter = $('#adminProductStatusFilter')?.value || 'active';
+
+    const filtered = (adminData.products || []).filter((product) => {
+      const isActive = Number(product.active ?? 1) === 1;
+      if (statusFilter === 'active' && !isActive) return false;
+      if (statusFilter === 'archived' && isActive) return false;
+      const kind = product.product_kind || 'finished';
+      if (typeFilter === 'unpriced' && Number(product.price) > 0) return false;
+      if (['finished', 'raw', 'packaging'].includes(typeFilter) && kind !== typeFilter) return false;
+      if (q && !`${product.name} ${product.sku_barcode} ${product.category_name || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      const empty = document.createElement('p');
+      empty.className = 'form-help';
+      empty.textContent = 'No products match the selected filter.';
+      list.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((product) => {
       const row = document.createElement('div');
       row.className = 'admin-list-row';
       const label = document.createElement('span');
       label.className = 'list-label product-admin-label';
       const name = document.createElement('strong');
-      name.textContent = product.name;
+      const isActive = Number(product.active ?? 1) === 1;
+      name.textContent = isActive ? product.name : `${product.name} (Archived)`;
       const meta = document.createElement('small');
-      meta.textContent = `${product.sku_barcode} · ${money(product.stock_qty)} ${product.unit} · Cost ${money(product.purchase_price)} · Sale ${money(product.price)}${Number(product.price) <= 0 ? ' · Set sale price to list' : ''}`;
+      const cost = Number(product.purchase_price) || 0;
+      const sale = Number(product.price) || 0;
+      const marginText = sale > 0 && cost > 0 ? ` · Margin ${Math.round(((sale - cost) / sale) * 100)}%` : '';
+      meta.textContent = `${product.sku_barcode} · ${(product.product_kind || 'finished').toUpperCase()} · ${money(product.stock_qty)} ${product.unit} · Cost ${money(cost)} · Sale ${money(sale)}${marginText}${product.product_kind === 'finished' && sale <= 0 ? ' · Set sale price to list' : ''}`;
       label.append(name, meta);
-      row.append(label, actionButton('Edit', () => editProduct(product)));
+      const actions = document.createElement('div');
+      actions.className = 'action-buttons';
+      actions.appendChild(actionButton('Edit', () => editProduct(product)));
+      actions.appendChild(actionButton(isActive ? 'Archive' : 'Restore', () => setProductActive(product, !isActive)));
+      row.append(label, actions);
       list.appendChild(row);
     });
+  }
+
+  async function setProductActive(product, active) {
+    if (!window.confirm(`${active ? 'Restore' : 'Archive'} "${product.name}"?`)) return;
+    try {
+      await postJson('api/admin_product.php', { action: 'set_active', id: product.id, active });
+      await loadAdmin();
+      await loadCatalog();
+      window.dispatchEvent(new CustomEvent('uap:data-changed'));
+      toast(`Product ${active ? 'restored' : 'archived'}`, 'success');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   }
 
   async function saveProduct(event) {
@@ -1087,6 +1518,7 @@
     try {
       await postJson('api/admin_product.php', {
         id: $('#productId').value || null,
+        product_kind: $('#adminProductKind').value || 'finished',
         name: $('#adminProductName').value.trim(),
         sku_barcode: $('#adminProductSku').value.trim(),
         category_id: $('#adminProductCategory').value || null,
@@ -1095,10 +1527,13 @@
         price: Number($('#adminProductPrice').value),
         batch_number: $('#adminProductBatch').value.trim(),
         stock_qty: Number($('#adminProductStock').value),
+        location: $('#adminProductLocation').value.trim() || 'Finished Goods',
+        reorder_level: Number($('#adminProductReorder').value) || 0,
       });
       resetProductForm();
       await loadAdmin();
       await loadCatalog();
+      window.dispatchEvent(new CustomEvent('uap:data-changed'));
       toast('Product saved', 'success');
     } catch (error) {
       toast(error.message, 'error');
@@ -1107,6 +1542,7 @@
 
   function editProduct(product) {
     $('#productId').value = product.id;
+    $('#adminProductKind').value = product.product_kind || 'finished';
     $('#adminProductName').value = product.name;
     $('#adminProductSku').value = product.sku_barcode;
     $('#adminProductCategory').value = product.category_id || '';
@@ -1115,6 +1551,8 @@
     $('#adminProductPrice').value = product.price;
     $('#adminProductBatch').value = product.batch_number || '';
     $('#adminProductStock').value = product.stock_qty;
+    $('#adminProductLocation').value = product.location || 'Finished Goods';
+    $('#adminProductReorder').value = product.reorder_level ?? 0;
     $('#cancelProductEdit').hidden = false;
     $('#productForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
@@ -1122,7 +1560,10 @@
   function resetProductForm() {
     $('#productForm').reset();
     $('#productId').value = '';
+    $('#adminProductKind').value = 'finished';
     $('#adminProductUnit').value = 'KG';
+    $('#adminProductLocation').value = 'Finished Goods';
+    $('#adminProductReorder').value = '0';
     $('#cancelProductEdit').hidden = true;
   }
 
@@ -1227,10 +1668,15 @@
       const name = document.createElement('strong');
       name.textContent = account.name;
       const meta = document.createElement('small');
-      meta.textContent = `${account.account_type} · opening ${money(account.opening_balance)} · ${account.active ? 'Active' : 'Disabled'}`;
+      const liveBal = account.current_balance !== undefined ? account.current_balance : account.opening_balance;
+      const numSuffix = account.account_number ? ` · ${account.account_number}` : '';
+      meta.textContent = `${account.account_type}${numSuffix} · Balance ${money(liveBal)} (Opening ${money(account.opening_balance)}) · ${Number(account.active) === 1 ? 'Active' : 'Disabled'}`;
       label.append(name, meta);
-      row.append(label);
-      row.appendChild(actionButton(account.active ? 'Disable' : 'Enable', () => setAccountActive(account, !account.active)));
+      const actions = document.createElement('div');
+      actions.className = 'action-buttons';
+      actions.appendChild(actionButton('Edit', () => editAccount(account)));
+      actions.appendChild(actionButton(Number(account.active) === 1 ? 'Disable' : 'Enable', () => setAccountActive(account, Number(account.active) !== 1)));
+      row.append(label, actions);
       list.appendChild(row);
     });
     const bankSelect = $('#bankAccountSelect');
@@ -1246,20 +1692,41 @@
     selectPaymentAccount($('#registerPaymentAccount'), $('#registerPaymentMethod').value);
   }
 
+  function editAccount(account) {
+    $('#accountId').value = account.id;
+    $('#accountName').value = account.name;
+    $('#accountType').value = account.account_type;
+    $('#accountNumber').value = account.account_number || '';
+    $('#accountOpening').value = account.opening_balance;
+    $('#accountSubmitBtn').textContent = 'Update account';
+    $('#cancelAccountEdit').hidden = false;
+    $('#accountForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function resetAccountForm() {
+    $('#accountForm').reset();
+    $('#accountId').value = '';
+    $('#accountOpening').value = '0';
+    $('#accountSubmitBtn').textContent = 'Add account';
+    $('#cancelAccountEdit').hidden = true;
+  }
+
   async function saveAccount(event) {
     event.preventDefault();
+    const id = $('#accountId')?.value || '';
     try {
       await postJson('api/admin_account.php', {
+        action: id ? 'update' : 'create',
+        id: id || null,
         name: $('#accountName').value.trim(),
         account_type: $('#accountType').value,
         account_number: $('#accountNumber').value.trim(),
         opening_balance: Number($('#accountOpening').value) || 0,
       });
-      $('#accountForm').reset();
-      $('#accountOpening').value = '0';
+      resetAccountForm();
       await loadAdmin();
       await loadPaymentAccounts();
-      toast('Payment account added', 'success');
+      toast(id ? 'Payment account updated' : 'Payment account added', 'success');
     } catch (error) {
       toast(error.message, 'error');
     }
@@ -1277,6 +1744,163 @@
     }
   }
 
+  function renderAdminAccounts() {
+    const list = $('#adminAccountRows');
+    if (!list) return;
+    list.replaceChildren();
+    (adminData.admins || []).forEach((admin) => {
+      const row = document.createElement('div');
+      row.className = 'admin-list-row';
+      const label = document.createElement('span');
+      label.className = 'list-label product-admin-label';
+      const name = document.createElement('strong');
+      name.textContent = `${admin.display_name}${Number(admin.id) === Number(currentUser?.id) ? ' (You)' : ''}`;
+      const meta = document.createElement('small');
+      meta.textContent = `${admin.username} · ${Number(admin.active) === 1 ? 'Active' : 'Disabled'} · ${Number(admin.has_recovery_code) === 1 ? 'Recovery code set' : 'No recovery code'}`;
+      label.append(name, meta);
+      row.append(label);
+      if (Number(admin.id) !== Number(currentUser?.id)) {
+        const nextActive = Number(admin.active) !== 1;
+        row.appendChild(actionButton(nextActive ? 'Enable' : 'Disable', () => toggleBackupAdmin(admin, nextActive)));
+      }
+      list.appendChild(row);
+    });
+  }
+
+  async function toggleBackupAdmin(admin, active) {
+    if (!window.confirm(`${active ? 'Enable' : 'Disable'} administrator "${admin.display_name}"?`)) return;
+    try {
+      await postJson('api/admin_account_security.php', { action: 'set_admin_active', id: admin.id, active });
+      await loadAdmin();
+      toast(`Administrator ${active ? 'enabled' : 'disabled'}`, 'success');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function changeAdminPassword(event) {
+    event.preventDefault();
+    try {
+      await postJson('api/admin_account_security.php', {
+        action: 'change_password',
+        current_password: $('#adminCurrPassForPwd').value,
+        new_password: $('#adminNewPass').value,
+      });
+      $('#adminPasswordForm').reset();
+      toast('Administrator password updated', 'success');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function regenerateAdminRecoveryCode(event) {
+    event.preventDefault();
+    try {
+      const res = await postJson('api/admin_account_security.php', {
+        action: 'regenerate_recovery',
+        current_password: $('#adminCurrPassForRec').value,
+      });
+      $('#adminRegenRecoveryForm').reset();
+      await loadAdmin();
+      if (res.data?.recovery_code) {
+        showRecoveryCodeModal(
+          res.data.recovery_code,
+          'New emergency recovery code',
+          'Your previous recovery code has been replaced. Save this new one-time code safely.'
+        );
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function createBackupAdmin(event) {
+    event.preventDefault();
+    try {
+      const res = await postJson('api/admin_account_security.php', {
+        action: 'create_backup_admin',
+        display_name: $('#backupAdminName').value.trim(),
+        username: $('#backupAdminUser').value.trim(),
+        password: $('#backupAdminPass').value,
+        current_password: $('#backupAdminConfirmPass').value,
+      });
+      $('#backupAdminForm').reset();
+      await loadAdmin();
+      toast('Backup administrator created', 'success');
+      if (res.data?.recovery_code) {
+        showRecoveryCodeModal(
+          res.data.recovery_code,
+          'Backup administrator recovery code',
+          'Save this one-time recovery code for the new backup administrator account.'
+        );
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  function updateReceiptPreview() {
+    const paper = $('#receiptPreviewPaper');
+    if (!paper) return;
+    const width = $('#settingWidth')?.value === '58' ? '58' : '80';
+    paper.className = `receipt-preview-paper width-${width}`;
+    $('#previewCompany').textContent = $('#settingCompany').value.trim() || 'USMAN AGRO PROCESSING';
+    const addr = $('#settingAddress').value.trim();
+    const phone = $('#settingPhone').value.trim();
+    $('#previewAddress').textContent = addr;
+    $('#previewAddress').hidden = !addr;
+    $('#previewPhone').textContent = phone;
+    $('#previewPhone').hidden = !phone;
+    $('#previewFooter').textContent = $('#settingFooter').value.trim() || 'Thank you for your business.';
+  }
+
+  function testReceiptPrint() {
+    const width = $('#settingWidth')?.value === '58' ? '58' : '80';
+    const win = window.open('', '_blank', 'width=420,height=600');
+    if (!win) {
+      toast('Allow pop-ups to preview thermal printing', 'error');
+      return;
+    }
+    const doc = win.document;
+    doc.open();
+    doc.write(`<!doctype html><html><head><meta charset="utf-8"><title>Test Receipt</title><style>
+      body{width:${width}mm;margin:0 auto;padding:3mm;font:11px/1.35 Arial,sans-serif;color:#111}
+      .center{text-align:center}hr{border:0;border-top:1px dashed #555;margin:8px 0}
+      .row{display:flex;justify-content:space-between}@media print{@page{size:${width}mm auto;margin:0}}
+    </style></head><body onload="window.print()"></body></html>`);
+    doc.close();
+    const header = doc.createElement('div');
+    header.className = 'center';
+    const h = doc.createElement('strong');
+    h.textContent = $('#settingCompany').value.trim() || 'USMAN AGRO PROCESSING';
+    const sub = doc.createElement('div');
+    sub.textContent = `Test Receipt (${width} mm)`;
+    header.append(h, sub);
+    if ($('#settingAddress').value.trim()) {
+      const a = doc.createElement('div');
+      a.textContent = $('#settingAddress').value.trim();
+      header.appendChild(a);
+    }
+    if ($('#settingPhone').value.trim()) {
+      const p = doc.createElement('div');
+      p.textContent = $('#settingPhone').value.trim();
+      header.appendChild(p);
+    }
+    const hr1 = doc.createElement('hr');
+    const row = doc.createElement('div');
+    row.className = 'row';
+    const item = doc.createElement('span');
+    item.textContent = 'Sample Item × 2 KG';
+    const amt = doc.createElement('strong');
+    amt.textContent = '250.00';
+    row.append(item, amt);
+    const hr2 = doc.createElement('hr');
+    const foot = doc.createElement('p');
+    foot.className = 'center';
+    foot.textContent = $('#settingFooter').value.trim() || 'Thank you for your business.';
+    doc.body.append(header, hr1, row, hr2, foot);
+  }
+
   async function saveSettings(event) {
     event.preventDefault();
     try {
@@ -1286,8 +1910,10 @@
         receipt_address: $('#settingAddress').value.trim(),
         receipt_footer: $('#settingFooter').value.trim(),
         printer_width: $('#settingWidth').value,
+        default_language: $('#settingDefaultLang')?.value || 'en',
+        default_theme: $('#settingDefaultTheme')?.value || 'light',
       });
-      toast('Receipt and printer settings saved', 'success');
+      toast('Receipt, printer, and store defaults saved', 'success');
     } catch (error) {
       toast(error.message, 'error');
     }

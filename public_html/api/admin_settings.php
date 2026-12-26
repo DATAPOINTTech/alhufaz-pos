@@ -21,6 +21,8 @@ try {
     $address = trim((string) ($input['receipt_address'] ?? ''));
     $footer = trim((string) ($input['receipt_footer'] ?? ''));
     $width = (string) ($input['printer_width'] ?? '');
+    $defaultLanguage = (string) ($input['default_language'] ?? 'en');
+    $defaultTheme = (string) ($input['default_theme'] ?? 'light');
 
     if ($companyName === '' || strlen($companyName) > 150
         || strlen($phone) > 60 || strlen($address) > 250 || strlen($footer) > 250) {
@@ -28,6 +30,12 @@ try {
     }
     if (!in_array($width, ['58', '80'], true)) {
         throw new InvalidArgumentException('Choose a supported 58mm or 80mm receipt width');
+    }
+    if (!in_array($defaultLanguage, ['en', 'ur', 'sd'], true)) {
+        throw new InvalidArgumentException('Choose a supported default language');
+    }
+    if (!in_array($defaultTheme, ['light', 'dark'], true)) {
+        throw new InvalidArgumentException('Choose a supported default theme');
     }
 
     $user = pos_current_user();
@@ -42,6 +50,8 @@ try {
         'receipt_address' => $address,
         'receipt_footer' => $footer,
         'printer_width' => $width,
+        'default_language' => $defaultLanguage,
+        'default_theme' => $defaultTheme,
     ] as $key => $value) {
         $stmt->execute([$key, $value, (int) $user['id']]);
     }

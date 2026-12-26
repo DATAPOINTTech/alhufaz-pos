@@ -10,10 +10,20 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
     pos_json_error(405, 'Method not allowed');
 }
 
+$user = pos_current_user();
+if (!$user) {
+    pos_json_error(401, 'Please sign in to continue');
+}
+
 try {
+    $payload = pos_license_status_payload(db());
+    if ($user['role'] !== 'Admin') {
+        $payload['license_key'] = '';
+        $payload['installation_uid'] = '';
+    }
     echo json_encode([
         'success' => true,
-        'data' => pos_license_status_payload(db()),
+        'data' => $payload,
     ]);
 } catch (Throwable $e) {
     error_log('License status failed: ' . $e->getMessage());

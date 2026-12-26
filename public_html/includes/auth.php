@@ -120,3 +120,21 @@ function pos_require_admin(): array
     return $user;
 }
 
+function pos_normalize_recovery_code(string $code): string
+{
+    return strtoupper(preg_replace('/[^a-zA-Z0-9]/', '', $code) ?? '');
+}
+
+function pos_generate_recovery_code(): array
+{
+    $alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    $len = strlen($alphabet);
+    $raw = '';
+    for ($i = 0; $i < 16; $i++) {
+        $raw .= $alphabet[random_int(0, $len - 1)];
+    }
+    $formatted = implode('-', str_split($raw, 4));
+    $hash = password_hash($raw, PASSWORD_DEFAULT);
+    return ['code' => $formatted, 'hash' => $hash];
+}
+

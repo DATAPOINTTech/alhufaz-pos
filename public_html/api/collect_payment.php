@@ -3,12 +3,14 @@
 declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
 require_once __DIR__ . '/../config/db.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     pos_json_error(405, 'Method not allowed');
 }
 pos_require_permission('payments.collect');
+pos_require_module(db(), 'pos');
 pos_require_csrf();
 
 try {
@@ -47,16 +49,17 @@ try {
     $pdo = db();
     $pdo->beginTransaction();
     $saleStmt = $pdo->prepare(
-        'SELECT id, customer_id, total_amount, paid_amount, status
+        'SELECT id, customer_id, total_amount, COALESCE(returned_amount, 0) AS returned_amount, paid_amount, status
          FROM sales WHERE id = ? FOR UPDATE'
     );
     $saleStmt->execute([$saleId]);
     $sale = $saleStmt->fetch();
-    if (!$sale || $sale['status'] === 'Quotation' || $sale['status'] === 'Draft') {
+    if (!$sale || $sale['status'] === 'Quotation' || $sale['status'] === 'Draft' || $sale['status'] === 'Returned') {
         throw new InvalidArgumentException('This sale cannot receive a payment');
     }
 
-    $remaining = round((float) $sale['total_amount'] - (float) $sale['paid_amount'], 2);
+    $netTotal = round(max(0.0, (float) $sale['total_amount'] - (float) $sale['returned_amount']), 2);
+    $remaining = round($netTotal - (float) $sale['paid_amount'], 2);
     if ($remaining <= 0) {
         throw new InvalidArgumentException('This sale has no outstanding balance');
     }
@@ -119,7 +122,7 @@ try {
     ]);
 
     $newPaid = round((float) $sale['paid_amount'] + $appliedAmount, 2);
-    $newStatus = $newPaid + 0.000001 >= (float) $sale['total_amount'] ? 'Completed' : 'Pending';
+    $newStatus = $newPaid + 0.000001 >= $netTotal ? 'Completed' : 'Pending';
     $update = $pdo->prepare(
         'UPDATE sales SET paid_amount = ?, status = ?, cash_account_id = ?, payment_method = ?
          WHERE id = ?'
@@ -137,7 +140,7 @@ try {
         'success' => true,
         'data' => [
             'paid_amount' => $newPaid,
-            'outstanding_amount' => round((float) $sale['total_amount'] - $newPaid, 2),
+            'outstanding_amount' => round(max(0.0, $netTotal - $newPaid), 2),
             'change_amount' => $changeAmount,
             'status' => $newStatus,
         ],

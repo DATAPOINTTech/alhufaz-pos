@@ -3,12 +3,14 @@
 declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
 require_once __DIR__ . '/../config/db.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     pos_json_error(405, 'Method not allowed');
 }
 pos_require_admin();
+pos_require_module(db(), 'bank');
 pos_require_csrf();
 
 function statement_date(string $value): string

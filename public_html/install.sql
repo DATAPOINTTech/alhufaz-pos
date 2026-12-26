@@ -24,6 +24,7 @@ CREATE TABLE categories (
 CREATE TABLE products (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT,
   category_id INT UNSIGNED DEFAULT NULL,
+  product_kind ENUM('raw', 'finished', 'packaging') NOT NULL DEFAULT 'finished',
   sku_barcode VARCHAR(50) NOT NULL,
   name VARCHAR(150) NOT NULL,
   unit VARCHAR(50) NOT NULL DEFAULT 'KG',
@@ -31,11 +32,15 @@ CREATE TABLE products (
   purchase_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   batch_number VARCHAR(50) DEFAULT NULL,
   stock_qty DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  location VARCHAR(80) NOT NULL DEFAULT 'Finished Goods',
+  reorder_level DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uq_products_sku_barcode (sku_barcode),
   KEY idx_products_category (category_id),
   KEY idx_products_name (name),
+  KEY idx_products_active_kind (active, product_kind),
   CONSTRAINT fk_products_category FOREIGN KEY (category_id)
     REFERENCES categories (id) ON UPDATE CASCADE ON DELETE SET NULL,
   CONSTRAINT chk_products_price CHECK (price >= 0),
@@ -53,10 +58,11 @@ CREATE TABLE sales (
   discount_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   additional_charges DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   total_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  returned_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   paid_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   payment_method VARCHAR(50) NOT NULL DEFAULT 'Cash',
   cash_account_id INT UNSIGNED DEFAULT NULL,
-  status ENUM('Completed', 'Draft', 'Quotation', 'Pending') NOT NULL DEFAULT 'Completed',
+  status ENUM('Completed', 'Draft', 'Quotation', 'Pending', 'Returned') NOT NULL DEFAULT 'Completed',
   notes TEXT DEFAULT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
@@ -99,6 +105,7 @@ CREATE TABLE users (
   username VARCHAR(80) NOT NULL,
   display_name VARCHAR(150) NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
+  recovery_code_hash VARCHAR(255) DEFAULT NULL,
   role ENUM('Admin', 'Sales') NOT NULL DEFAULT 'Sales',
   active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -367,3 +374,254 @@ INSERT INTO app_settings (setting_key, setting_value) VALUES
   ('default_language', 'en'),
   ('default_theme', 'light'),
   ('license_portal_url', '');
+
+CREATE TABLE stock_movements (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  product_id INT UNSIGNED NOT NULL,
+  movement_type ENUM('sale', 'quote_convert', 'return', 'purchase_receipt', 'processing_in', 'processing_out', 'packaging', 'adjustment') NOT NULL,
+  quantity_delta DECIMAL(12,2) NOT NULL,
+  balance_after DECIMAL(12,2) NOT NULL,
+  reference_type VARCHAR(40) DEFAULT NULL,
+  reference_id INT UNSIGNED DEFAULT NULL,
+  notes VARCHAR(255) DEFAULT NULL,
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_stock_movements_product_date (product_id, created_at),
+  KEY idx_stock_movements_ref (reference_type, reference_id),
+  CONSTRAINT fk_stock_movements_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_stock_movements_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE sale_returns (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  sale_id INT UNSIGNED NOT NULL,
+  return_no VARCHAR(50) NOT NULL,
+  return_date DATE NOT NULL,
+  total_amount DECIMAL(12,2) NOT NULL,
+  refund_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  cash_account_id INT UNSIGNED DEFAULT NULL,
+  payment_method VARCHAR(50) DEFAULT NULL,
+  reason VARCHAR(500) DEFAULT NULL,
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_sale_returns_no (return_no),
+  KEY idx_sale_returns_sale (sale_id),
+  CONSTRAINT fk_sale_returns_sale FOREIGN KEY (sale_id)
+    REFERENCES sales (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_sale_returns_account FOREIGN KEY (cash_account_id)
+    REFERENCES cash_accounts (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_sale_returns_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE sale_return_items (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  return_id INT UNSIGNED NOT NULL,
+  sale_item_id INT UNSIGNED NOT NULL,
+  product_id INT UNSIGNED NOT NULL,
+  quantity DECIMAL(12,2) NOT NULL,
+  unit_price DECIMAL(12,2) NOT NULL,
+  subtotal DECIMAL(12,2) NOT NULL,
+  PRIMARY KEY (id),
+  KEY idx_sale_return_items_ret (return_id),
+  KEY idx_sale_return_items_sale_item (sale_item_id),
+  CONSTRAINT fk_sale_return_items_ret FOREIGN KEY (return_id)
+    REFERENCES sale_returns (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_sale_return_items_sale_item FOREIGN KEY (sale_item_id)
+    REFERENCES sale_items (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_sale_return_items_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT chk_sale_return_qty CHECK (quantity > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE suppliers (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(150) NOT NULL,
+  phone VARCHAR(40) DEFAULT NULL,
+  email VARCHAR(150) DEFAULT NULL,
+  address VARCHAR(255) DEFAULT NULL,
+  materials_summary VARCHAR(200) DEFAULT NULL,
+  quality_score DECIMAL(4,1) NOT NULL DEFAULT 95.0,
+  tier_label ENUM('Preferred', 'Approved') NOT NULL DEFAULT 'Approved',
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_suppliers_name (name)
+) ENGINE=InnoDB;
+
+INSERT INTO suppliers (name, materials_summary, quality_score, tier_label) VALUES
+  ('GreenFields Grain Co.', 'Maize · Wheat', 98.0, 'Preferred'),
+  ('Sun Valley Commodities', 'Rice · Millet', 95.0, 'Approved'),
+  ('HarvestBridge Farms', 'Pulses · Oilseeds', 97.0, 'Approved');
+
+INSERT INTO products
+  (category_id, product_kind, sku_barcode, name, unit, price, purchase_price, batch_number, stock_qty, location, reorder_level)
+VALUES
+  (1, 'raw', 'RM-MZ-001', 'Maize Grain (Raw)', 'KG', 0.00, 78.00, 'RM-2026-01', 4800.00, 'Warehouse A', 6000.00),
+  (1, 'raw', 'RM-WH-002', 'Wheat Grain (Raw)', 'KG', 0.00, 88.00, 'RM-2026-02', 7200.00, 'Warehouse A', 4000.00),
+  (1, 'raw', 'RM-RC-003', 'Paddy Rice (Raw)', 'KG', 0.00, 105.00, 'RM-2026-03', 1100.00, 'Warehouse B', 2000.00);
+
+CREATE TABLE purchase_orders (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  po_number VARCHAR(50) NOT NULL,
+  supplier_id INT UNSIGNED NOT NULL,
+  raw_product_id INT UNSIGNED NOT NULL,
+  quantity DECIMAL(12,2) NOT NULL,
+  received_qty DECIMAL(12,2) DEFAULT NULL,
+  weighbridge_ref VARCHAR(120) DEFAULT NULL,
+  arrival_moisture DECIMAL(5,2) DEFAULT NULL,
+  unit ENUM('kg', 'tons', 'maund') NOT NULL DEFAULT 'kg',
+  unit_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  total_cost DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  paid_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  cash_account_id INT UNSIGNED DEFAULT NULL,
+  expected_date DATE NOT NULL,
+  status ENUM('Ordered', 'In transit', 'Received', 'Cancelled') NOT NULL DEFAULT 'Ordered',
+  notes VARCHAR(500) DEFAULT NULL,
+  received_at DATETIME DEFAULT NULL,
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_purchase_orders_po (po_number),
+  KEY idx_purchase_orders_status (status, expected_date),
+  CONSTRAINT fk_po_supplier FOREIGN KEY (supplier_id)
+    REFERENCES suppliers (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_po_product FOREIGN KEY (raw_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_po_account FOREIGN KEY (cash_account_id)
+    REFERENCES cash_accounts (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_po_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT chk_po_quantity CHECK (quantity > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE supplier_payments (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  purchase_order_id INT UNSIGNED NOT NULL,
+  supplier_id INT UNSIGNED NOT NULL,
+  cash_account_id INT UNSIGNED NOT NULL,
+  amount DECIMAL(12,2) NOT NULL,
+  reference VARCHAR(120) DEFAULT NULL,
+  notes VARCHAR(255) DEFAULT NULL,
+  paid_at DATETIME NOT NULL,
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_supplier_payments_po (purchase_order_id),
+  KEY idx_supplier_payments_supplier (supplier_id),
+  CONSTRAINT fk_sup_pay_po FOREIGN KEY (purchase_order_id)
+    REFERENCES purchase_orders (id) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT fk_sup_pay_supplier FOREIGN KEY (supplier_id)
+    REFERENCES suppliers (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_sup_pay_account FOREIGN KEY (cash_account_id)
+    REFERENCES cash_accounts (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_sup_pay_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT chk_sup_pay_amount CHECK (amount > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE processing_batches (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  batch_code VARCHAR(50) NOT NULL,
+  input_product_id INT UNSIGNED NOT NULL,
+  output_product_id INT UNSIGNED NOT NULL,
+  byproduct_product_id INT UNSIGNED DEFAULT NULL,
+  line_name VARCHAR(80) NOT NULL,
+  input_qty DECIMAL(12,2) NOT NULL,
+  output_qty DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  byproduct_qty DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  yield_pct DECIMAL(5,2) NOT NULL DEFAULT 82.00,
+  progress_pct TINYINT UNSIGNED NOT NULL DEFAULT 10,
+  status ENUM('In progress', 'Completed', 'Cancelled') NOT NULL DEFAULT 'In progress',
+  started_by INT UNSIGNED DEFAULT NULL,
+  started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  completed_at DATETIME DEFAULT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_processing_batch_code (batch_code),
+  KEY idx_processing_status (status, started_at),
+  CONSTRAINT fk_proc_input FOREIGN KEY (input_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_proc_output FOREIGN KEY (output_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_proc_byproduct FOREIGN KEY (byproduct_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_proc_user FOREIGN KEY (started_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT chk_proc_input_qty CHECK (input_qty > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE quality_inspections (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  inspection_code VARCHAR(50) NOT NULL,
+  batch_id INT UNSIGNED DEFAULT NULL,
+  lot_reference VARCHAR(80) NOT NULL,
+  product_id INT UNSIGNED NOT NULL,
+  moisture_pct DECIMAL(5,2) NOT NULL,
+  grade ENUM('Grade A', 'Grade B', 'Grade C') NOT NULL DEFAULT 'Grade A',
+  result ENUM('Passed', 'On hold', 'Rejected') NOT NULL DEFAULT 'Passed',
+  inspector_name VARCHAR(120) NOT NULL,
+  notes VARCHAR(500) DEFAULT NULL,
+  inspected_date DATE NOT NULL,
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_qc_code (inspection_code),
+  KEY idx_qc_result_date (result, inspected_date),
+  CONSTRAINT fk_qc_batch FOREIGN KEY (batch_id)
+    REFERENCES processing_batches (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_qc_product FOREIGN KEY (product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_qc_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE packaging_runs (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  run_code VARCHAR(50) NOT NULL,
+  batch_id INT UNSIGNED DEFAULT NULL,
+  source_product_id INT UNSIGNED DEFAULT NULL,
+  target_product_id INT UNSIGNED NOT NULL,
+  pack_size_kg DECIMAL(10,2) NOT NULL DEFAULT 1.00,
+  pack_count INT UNSIGNED NOT NULL,
+  packaging_line VARCHAR(80) NOT NULL DEFAULT 'Pack line A',
+  operator_name VARCHAR(120) NOT NULL,
+  status ENUM('Complete') NOT NULL DEFAULT 'Complete',
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_pack_run_code (run_code),
+  KEY idx_pack_run_date (created_at),
+  CONSTRAINT fk_pack_batch FOREIGN KEY (batch_id)
+    REFERENCES processing_batches (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_pack_source FOREIGN KEY (source_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_pack_target FOREIGN KEY (target_product_id)
+    REFERENCES products (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+  CONSTRAINT fk_pack_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT chk_pack_count CHECK (pack_count > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE dispatches (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  dispatch_code VARCHAR(50) NOT NULL,
+  sale_id INT UNSIGNED DEFAULT NULL,
+  customer_name VARCHAR(150) NOT NULL,
+  route_name VARCHAR(120) NOT NULL,
+  order_count INT UNSIGNED NOT NULL DEFAULT 1,
+  departure_time VARCHAR(40) NOT NULL DEFAULT 'Today',
+  status ENUM('Ready', 'In transit', 'Delivered') NOT NULL DEFAULT 'Ready',
+  created_by INT UNSIGNED DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_dispatch_code (dispatch_code),
+  KEY idx_dispatch_status (status, created_at),
+  CONSTRAINT fk_dispatch_sale FOREIGN KEY (sale_id)
+    REFERENCES sales (id) ON UPDATE CASCADE ON DELETE SET NULL,
+  CONSTRAINT fk_dispatch_user FOREIGN KEY (created_by)
+    REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB;

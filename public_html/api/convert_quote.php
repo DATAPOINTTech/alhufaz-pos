@@ -3,12 +3,15 @@
 declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/licensing.php';
+require_once __DIR__ . '/../includes/stock.php';
 require_once __DIR__ . '/../config/db.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     pos_json_error(405, 'Method not allowed');
 }
 pos_require_permission('quotations.manage');
+pos_require_module(db(), 'pos');
 pos_require_csrf();
 
 try {
@@ -79,28 +82,25 @@ try {
         }
     }
 
+    $user = pos_current_user();
+    $userId = $user ? (int) $user['id'] : null;
     $itemStmt = $pdo->prepare(
         'SELECT product_id, quantity FROM sale_items WHERE sale_id = ? ORDER BY product_id'
     );
     $itemStmt->execute([$saleId]);
     $items = $itemStmt->fetchAll();
-    $productStmt = $pdo->prepare('SELECT name, stock_qty FROM products WHERE id = ? FOR UPDATE');
-    $stockStmt = $pdo->prepare(
-        'UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?'
-    );
     foreach ($items as $item) {
-        $productStmt->execute([$item['product_id']]);
-        $product = $productStmt->fetch();
-        if (!$product || (float) $product['stock_qty'] + 0.000001 < (float) $item['quantity']) {
-            throw new RuntimeException('Insufficient stock for ' . ($product['name'] ?? 'a quoted product'));
-        }
-        $stockStmt->execute([$item['quantity'], $item['product_id'], $item['quantity']]);
-        if ($stockStmt->rowCount() !== 1) {
-            throw new RuntimeException('Stock changed during conversion. Please try again.');
-        }
+        pos_adjust_product_stock(
+            $pdo,
+            (int) $item['product_id'],
+            -(float) $item['quantity'],
+            'quote_convert',
+            'sale',
+            $saleId,
+            'Quotation converted ' . $sale['invoice_no'],
+            $userId
+        );
     }
-
-    $user = pos_current_user();
     if ($amount > 0) {
         $paymentStmt = $pdo->prepare(
             'INSERT INTO payments

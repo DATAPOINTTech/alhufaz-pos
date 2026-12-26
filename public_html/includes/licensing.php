@@ -266,3 +266,18 @@ function pos_portal_is_configured(PDO $pdo): bool
 {
     return pos_get_setting($pdo, 'company_portal_admin_hash') !== '';
 }
+
+function pos_require_module(PDO $pdo, string $module): array
+{
+    $status = pos_license_status_payload($pdo);
+    if (in_array($module, ['admin', 'overview'], true)) {
+        return $status;
+    }
+    if (!$status['is_active']) {
+        pos_json_error(403, 'Your software license is ' . strtoupper((string) $status['status']) . '. Activate or renew your license in Administration.');
+    }
+    if (!in_array($module, $status['modules'], true)) {
+        pos_json_error(403, 'The ' . $module . ' module is not included in your ' . $status['plan_name'] . ' plan.');
+    }
+    return $status;
+}

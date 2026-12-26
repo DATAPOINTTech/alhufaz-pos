@@ -40,6 +40,15 @@ try {
         }
     }
 
+    $license = null;
+    if ($user) {
+        $license = pos_license_status_payload(db());
+        if ($user['role'] !== 'Admin') {
+            $license['license_key'] = '';
+            $license['installation_uid'] = '';
+        }
+    }
+
     echo json_encode([
         'success' => true,
         'data' => [
@@ -47,7 +56,11 @@ try {
             'user' => $user,
             'permissions' => $permissions,
             'csrf_token' => pos_csrf_token(),
-            'license' => pos_license_status_payload(db()),
+            'license' => $license,
+            'defaults' => [
+                'language' => pos_get_setting(db(), 'default_language', 'en'),
+                'theme' => pos_get_setting(db(), 'default_theme', 'light'),
+            ],
         ],
     ]);
 } catch (Throwable $e) {

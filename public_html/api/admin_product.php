@@ -17,17 +17,51 @@ try {
         throw new InvalidArgumentException('Invalid product details');
     }
 
+    $action = (string) ($input['action'] ?? 'save');
+    if ($action === 'set_active') {
+        $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
+        $active = $input['active'] ?? null;
+        if (!$id || $id < 1 || !is_bool($active)) {
+            throw new InvalidArgumentException('Choose a product and valid state');
+        }
+        $stmt = db()->prepare('UPDATE products SET active = ? WHERE id = ?');
+        $stmt->execute([$active ? 1 : 0, $id]);
+        if ($stmt->rowCount() === 0) {
+            $check = db()->prepare('SELECT id FROM products WHERE id = ?');
+            $check->execute([$id]);
+            if (!$check->fetchColumn()) {
+                throw new InvalidArgumentException('Product was not found');
+            }
+        }
+        echo json_encode(['success' => true]);
+        exit;
+    }
+
     $name = trim((string) ($input['name'] ?? ''));
     $sku = trim((string) ($input['sku_barcode'] ?? ''));
     $unit = trim((string) ($input['unit'] ?? 'KG'));
     $batch = trim((string) ($input['batch_number'] ?? ''));
     $category = $input['category_id'] ?? '';
+    $productKind = (string) ($input['product_kind'] ?? 'finished');
+    $location = trim((string) ($input['location'] ?? ($productKind === 'raw' ? 'Warehouse A' : 'Finished Goods')));
+    $reorderRaw = $input['reorder_level'] ?? 0;
     $priceRaw = $input['price'] ?? null;
     $purchasePriceRaw = $input['purchase_price'] ?? null;
     $stockRaw = $input['stock_qty'] ?? null;
     $price = is_numeric($priceRaw) ? (float) $priceRaw : -1;
     $purchasePrice = is_numeric($purchasePriceRaw) ? (float) $purchasePriceRaw : -1;
     $stock = is_numeric($stockRaw) ? (float) $stockRaw : -1;
+    $reorder = is_numeric($reorderRaw) ? (float) $reorderRaw : 0.0;
+
+    if (!in_array($productKind, ['raw', 'finished', 'packaging'], true)) {
+        throw new InvalidArgumentException('Choose a valid product type');
+    }
+    if ($location === '' || strlen($location) > 80) {
+        $location = 'Finished Goods';
+    }
+    if (!is_finite($reorder) || $reorder < 0 || $reorder > 9999999999.99) {
+        throw new InvalidArgumentException('Reorder level must be non-negative');
+    }
 
     if ($name === '' || strlen($name) > 150 || $sku === '' || strlen($sku) > 50) {
         throw new InvalidArgumentException('Product name and unique SKU/barcode are required');
@@ -64,11 +98,13 @@ try {
     $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
     if ($id) {
         $stmt = db()->prepare(
-            'UPDATE products SET category_id = ?, sku_barcode = ?, name = ?, unit = ?,
-             price = ?, purchase_price = ?, batch_number = ?, stock_qty = ? WHERE id = ?'
+            'UPDATE products SET category_id = ?, product_kind = ?, sku_barcode = ?, name = ?, unit = ?,
+             price = ?, purchase_price = ?, batch_number = ?, stock_qty = ?, location = ?, reorder_level = ?
+             WHERE id = ?'
         );
         $stmt->execute([
             $categoryId,
+            $productKind,
             $sku,
             $name,
             $unit,
@@ -76,6 +112,8 @@ try {
             number_format($purchasePrice, 2, '.', ''),
             $batch ?: null,
             number_format($stock, 2, '.', ''),
+            $location,
+            number_format($reorder, 2, '.', ''),
             $id,
         ]);
         if ($stmt->rowCount() === 0) {
@@ -89,11 +127,12 @@ try {
     } else {
         $stmt = db()->prepare(
             'INSERT INTO products
-             (category_id, sku_barcode, name, unit, price, purchase_price, batch_number, stock_qty)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+             (category_id, product_kind, sku_barcode, name, unit, price, purchase_price, batch_number, stock_qty, location, reorder_level)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         $stmt->execute([
             $categoryId,
+            $productKind,
             $sku,
             $name,
             $unit,
@@ -101,6 +140,8 @@ try {
             number_format($purchasePrice, 2, '.', ''),
             $batch ?: null,
             number_format($stock, 2, '.', ''),
+            $location,
+            number_format($reorder, 2, '.', ''),
         ]);
         $productId = (int) db()->lastInsertId();
     }

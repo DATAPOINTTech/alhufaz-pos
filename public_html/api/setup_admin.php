@@ -39,11 +39,18 @@ try {
         pos_json_error(409, 'Administrator setup is already complete');
     }
 
+    $recovery = pos_generate_recovery_code();
     $stmt = $pdo->prepare(
-        'INSERT INTO users (username, display_name, password_hash, role)
-         VALUES (?, ?, ?, ?)'
+        'INSERT INTO users (username, display_name, password_hash, recovery_code_hash, role)
+         VALUES (?, ?, ?, ?, ?)'
     );
-    $stmt->execute([$username, $displayName, password_hash($password, PASSWORD_DEFAULT), 'Admin']);
+    $stmt->execute([
+        $username,
+        $displayName,
+        password_hash($password, PASSWORD_DEFAULT),
+        $recovery['hash'],
+        'Admin',
+    ]);
     $userId = (int) $pdo->lastInsertId();
     $pdo->exec('UPDATE installation_state SET setup_complete = 1 WHERE id = 1');
     $pdo->commit();
@@ -54,7 +61,13 @@ try {
         'display_name' => $displayName,
         'role' => 'Admin',
     ]);
-    echo json_encode(['success' => true, 'data' => ['role' => 'Admin']]);
+    echo json_encode([
+        'success' => true,
+        'data' => [
+            'role' => 'Admin',
+            'recovery_code' => $recovery['code'],
+        ],
+    ]);
 } catch (InvalidArgumentException $e) {
     if (isset($pdo) && $pdo->inTransaction()) {
         $pdo->rollBack();

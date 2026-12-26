@@ -56,6 +56,34 @@ try {
         throw new InvalidArgumentException('Opening balance must have up to 2 decimal places');
     }
 
+    $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
+    if ($action === 'update' || $id) {
+        if (!$id || $id < 1) {
+            throw new InvalidArgumentException('Choose an account to update');
+        }
+        $stmt = $pdo->prepare(
+            'UPDATE cash_accounts
+             SET name = ?, account_type = ?, account_number = ?, opening_balance = ?
+             WHERE id = ?'
+        );
+        $stmt->execute([
+            $name,
+            $type,
+            $accountNumber ?: null,
+            number_format($opening, 2, '.', ''),
+            $id,
+        ]);
+        if ($stmt->rowCount() === 0) {
+            $check = $pdo->prepare('SELECT id FROM cash_accounts WHERE id = ?');
+            $check->execute([$id]);
+            if (!$check->fetchColumn()) {
+                throw new InvalidArgumentException('Account was not found');
+            }
+        }
+        echo json_encode(['success' => true, 'data' => ['id' => $id]]);
+        exit;
+    }
+
     $stmt = $pdo->prepare(
         'INSERT INTO cash_accounts (name, account_type, account_number, opening_balance)
          VALUES (?, ?, ?, ?)'
